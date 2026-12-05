@@ -6,8 +6,8 @@ import { NextResponse, type NextRequest } from 'next/server';
 const PUBLIC_EXACT_PATHS = ['/', '/login', '/set-password', '/registro', '/olvide-contrasena'];
 // Prefix-match public routes (auth handshake callbacks).
 // /api/cron/* se protege con CRON_SECRET en el propio handler (Vercel Cron no tiene sesión);
-// /api/square/webhook, con la firma HMAC de Square.
-const PUBLIC_PREFIX_PATHS = ['/auth/callback', '/auth/confirm', '/api/cron', '/api/square/webhook'];
+// /api/square/webhook, con la firma HMAC de Square; /api/ghl/*, con GHL_API_KEY (GoHighLevel no tiene sesión).
+const PUBLIC_PREFIX_PATHS = ['/auth/callback', '/auth/confirm', '/api/cron', '/api/square/webhook', '/api/ghl'];
 
 export async function proxy(request: NextRequest) {
   const hostname = request.headers.get('host') || '';

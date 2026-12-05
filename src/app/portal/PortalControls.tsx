@@ -178,9 +178,15 @@ export function CardPayButton({
               disabled={pending || !valid}
               onClick={() =>
                 startTransition(async () => {
-                  const res = await createCardCheckout({ amount: value, targetInvoiceId: invoiceId || null });
-                  if (!res.ok) return toast(res.error, 'error');
-                  window.location.assign(res.url);
+                  try {
+                    const res = await createCardCheckout({ amount: value, targetInvoiceId: invoiceId || null });
+                    if (!res.ok) return toast(res.error, 'error');
+                    if (!/^https:\/\//.test(res.url)) return toast('Square no devolvió un enlace válido. Intenta de nuevo o usa transferencia.', 'error');
+                    window.location.assign(res.url);
+                  } catch {
+                    // Caída de red o del servidor: sin esto el botón no hacía nada y el cliente no sabía qué pasó.
+                    toast('No pudimos abrir Square. Revisa tu conexión e intenta de nuevo, o paga por transferencia.', 'error');
+                  }
                 })
               }
             >
@@ -232,8 +238,15 @@ export function CardReturn({ checkoutId }: { checkoutId: string }) {
     started.current = true;
     let tries = 0;
     const check = async () => {
-      const res = await confirmCardCheckout(checkoutId);
-      const outcome = res.ok ? res.outcome : 'FAILED';
+      // Si la confirmación se cae (red, servidor lento), se trata como "aún pendiente" y se reintenta;
+      // antes quedaba en "Confirmando…" para siempre.
+      let outcome: string;
+      try {
+        const res = await confirmCardCheckout(checkoutId);
+        outcome = res.ok ? res.outcome : 'PENDING';
+      } catch {
+        outcome = 'PENDING';
+      }
       if (outcome === 'PAID') {
         setState('paid');
         router.refresh();
