@@ -100,7 +100,7 @@ export default async function VerGuiasPage({ searchParams }: Props) {
           <tbody>
             {guides.map((g) => {
               const isPkg = g.series === 'PKG';
-              const status = isPkg && g.pkg ? PKG_STATUS[g.pkg.status] : GUIDE_STATUS[g.status];
+              const status = isPkg && g.pkg && g.status !== 'VOIDED' ? PKG_STATUS[g.pkg.status] : GUIDE_STATUS[g.status];
               return (
                 <tr key={g.id} style={g.status === 'VOIDED' ? { opacity: 0.55 } : undefined}>
                   <td>

@@ -70,10 +70,13 @@ export function GuideRowActions({ guide }: { guide: EditableGuide }) {
           {retained ? 'Liberar' : 'Retener'}
         </ActionButton>
       )}
-      {isIfl && !voided && guide.status !== 'DELIVERED' && (
+      {!voided && guide.status !== 'DELIVERED' && (
         <ActionButton
           className="btn btn-ghost btn-sm"
-          prompt={{ label: `¿Anular la guía ${guide.code}? El número no se reutiliza. Motivo (opcional):`, placeholder: 'Ej. error en el destinatario' }}
+          prompt={{
+            label: `¿Anular la guía ${guide.code}? El número no se reutiliza.${isIfl ? '' : ' La caja y su contenido no cambian; puedes volver a generar su guía desde el PKG.'} Motivo (opcional):`,
+            placeholder: isIfl ? 'Ej. error en el destinatario' : 'Ej. guía de la caja de más',
+          }}
           confirmLabel="Anular guía"
           success="Guía anulada"
           action={(reason) => voidGuide(guide.id, reason)}

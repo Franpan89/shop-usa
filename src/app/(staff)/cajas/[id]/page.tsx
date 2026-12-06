@@ -19,7 +19,7 @@ export default async function PkgDetailPage({ params }: { params: Promise<{ id: 
     where: { id },
     include: {
       dispatch: true,
-      guide: { select: { id: true, code: true, printCount: true } },
+      guide: { select: { id: true, code: true, printCount: true, status: true } },
       products: {
         where: { status: { not: 'CANCELLED' } },
         include: { client: { select: { id: true, name: true, code: true } } },

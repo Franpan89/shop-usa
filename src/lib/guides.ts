@@ -51,7 +51,12 @@ export async function seedRefCounter(db: Db, tenantId: string, prefix: string, s
  */
 export async function ensurePkgGuide(db: Db, pkg: { id: string; tenantId: string; number: number }, createdBy?: string | null) {
   const existing = await db.guide.findUnique({ where: { pkgId: pkg.id } });
-  if (existing) return { guide: existing, created: false };
+  if (existing) {
+    // Una guía de caja anulada por sobrar se reactiva al volver a generarla (cada PKG tiene una sola).
+    if (existing.status !== 'VOIDED') return { guide: existing, created: false };
+    const restored = await db.guide.update({ where: { id: existing.id }, data: { status: 'CREATED', voidedAt: null, voidReason: null } });
+    return { guide: restored, created: true };
+  }
   const number = await nextIflNumber(db, pkg.tenantId);
   const guide = await db.guide.create({
     data: {
