@@ -7,7 +7,8 @@
 import assert from 'node:assert/strict';
 import prisma from '@/lib/prisma';
 import { createClient } from '@/app/actions/clients';
-import { createOrder, cancelOrder, authorizeCourtesy } from '@/app/actions/orders';
+import { createOrder, cancelOrder, authorizeCourtesy, removeOrderProduct, updateOrder } from '@/app/actions/orders';
+import { computePurchase } from '@/lib/domain/pricing';
 import { approvePayment, registerPayment } from '@/app/actions/payments';
 import { markProductsPurchased, receiveProducts, setProductPhoto, createCasilleroItems, registerCustodyPackage } from '@/app/actions/purchasing';
 import { closeConsolidation, setConsolidationWeight, setConsolidationDecision } from '@/app/actions/consolidations';
@@ -625,6 +626,86 @@ async function main() {
   assert.equal(await prisma.guide.count({ where: { id: late.guideId } }), 0);
   created.pkgs = created.pkgs.filter((id) => id !== plain.pkgId);
   step('borrar un PKG vacío borra también su guía');
+
+  console.log('Pedidos — eliminar productos (sin stock) y editar fotos');
+  const rm = ok(await createClient(clientForm({ name: `E2E Rita ${stamp}`, phone: '+507 6000 0009', country: 'Panamá', city: 'Ciudad de Panamá', serviceFeePercent: '20', shippingCategoryId: panama.id })), 'crear Rita');
+  created.clients.push(rm.clientId);
+  const rmOrder = ok(await createOrder({
+    clientId: rm.clientId,
+    type: 'PERSONAL_SHOPPER',
+    items: [
+      { name: 'Bolso', quantity: 1, unitPrice: 50, imageUrl: 'https://example.test/bolso.jpg' },
+      { name: 'Gorra', quantity: 2, unitPrice: 30, imageUrl: 'https://example.test/gorra.jpg' },
+      { name: 'Reloj', quantity: 1, unitPrice: 20 },
+    ],
+  }), 'pedido de Rita');
+  const loadRm = () => prisma.order.findUniqueOrThrow({ where: { id: rmOrder.orderId }, include: { products: { orderBy: { createdAt: 'asc' } }, invoice: { include: { lines: true } } } });
+  let rmo = await loadRm();
+  const [bolso, gorra, reloj] = rmo.products;
+  const fullTotal = rmo.totalAmount;
+  ok(await registerPayment({ clientId: rm.clientId, amount: fullTotal, method: 'CASH', targetInvoiceId: rmo.invoice!.id }), 'Rita paga todo');
+  assert.equal((await loadRm()).status, 'READY_TO_BUY');
+
+  blocked(await removeOrderProduct('no-existe'), 'no encontrado', 'producto inexistente');
+  const removed = ok(await removeOrderProduct(gorra.id, 'Sin stock'), 'eliminar la gorra');
+  rmo = await loadRm();
+  const expected = computePurchase({ lines: [{ unitPrice: 50, quantity: 1 }, { unitPrice: 20, quantity: 1 }], taxRatePercent: rmo.taxRatePercent, serviceRatePercent: rmo.serviceFeePercent });
+  assert.equal(rmo.products.find((p) => p.id === gorra.id)?.status, 'CANCELLED');
+  assert.equal(rmo.subtotal, 70);
+  assert.equal(rmo.totalAmount, expected.total);
+  assert.equal(removed.total, expected.total);
+  assert.equal(rmo.invoice!.total, expected.total);
+  assert.equal(rmo.invoice!.lines.reduce((s, l) => s + l.amount, 0).toFixed(2), expected.total.toFixed(2));
+  assert.match(rmo.invoice!.lines.find((l) => l.kind === 'PRODUCTS')?.description ?? '', /\(2\)/);
+  assert.equal(rmo.invoice!.status, 'PAID');
+  assert.equal(rmo.invoice!.paidAmount, expected.total);
+  assert.equal(rmo.status, 'READY_TO_BUY');
+  step('al quitar un producto el pedido y su factura se recalculan con lo que queda');
+  const credit = (await getClientAccount(prisma, rm.clientId)).credit;
+  assert.equal(credit, Math.round((fullTotal - expected.total) * 100) / 100);
+  assert.equal(removed.creditReturned, credit);
+  step('lo que el cliente había pagado de más queda como saldo a favor');
+  const audited = await prisma.auditLog.findFirstOrThrow({ where: { action: 'order.product.remove', entityId: rmOrder.orderId } });
+  assert.equal((audited.data as { reason: string }).reason, 'Sin stock');
+  step('la eliminación queda auditada con su motivo');
+  blocked(await removeOrderProduct(gorra.id), 'ya fue eliminado', 'eliminar dos veces');
+  step('no se puede eliminar dos veces el mismo producto');
+
+  ok(await markProductsPurchased([bolso.id]), 'comprar el bolso');
+  blocked(await removeOrderProduct(bolso.id), 'ya fue comprado', 'eliminar un producto comprado');
+  step('un producto ya comprado no se puede eliminar (primero se deshace la compra)');
+  blocked(await updateOrder(rmOrder.orderId, { items: [{ name: 'Otro', quantity: 1, unitPrice: 5 }] }), 'ya hay productos comprados', 'editar con compras');
+
+  // Fotos: quitar y reemplazar antes de recibir; el producto recibido solo permite reemplazar.
+  ok(await setProductPhoto(bolso.id, null), 'quitar la foto del bolso');
+  assert.equal((await prisma.product.findUniqueOrThrow({ where: { id: bolso.id } })).imageUrl, null);
+  blocked(await receiveProducts([bolso.id]), 'foto', 'recibir sin foto tras quitarla');
+  ok(await setProductPhoto(bolso.id, 'https://example.test/bolso-2.jpg'), 'reemplazar la foto del bolso');
+  ok(await receiveProducts([bolso.id]), 'recibir el bolso');
+  blocked(await setProductPhoto(bolso.id, null), 'respaldo de la recepción', 'quitar la foto de un producto recibido');
+  ok(await setProductPhoto(bolso.id, 'https://example.test/bolso-3.jpg'), 'reemplazar la foto de un producto recibido');
+  assert.equal((await prisma.product.findUniqueOrThrow({ where: { id: bolso.id } })).imageUrl, 'https://example.test/bolso-3.jpg');
+  blocked(await setProductPhoto(gorra.id, 'https://example.test/x.jpg'), 'eliminado', 'foto de un producto eliminado');
+  step('fotos: se quitan y reemplazan antes de recibir; ya recibido solo se reemplaza');
+
+  assert.equal((await loadRm()).status, 'PARTIALLY_PURCHASED');
+  blocked(await removeOrderProduct(bolso.id), 'bodega', 'eliminar un producto ya recibido');
+  ok(await removeOrderProduct(reloj.id, 'Sin stock'), 'eliminar el reloj aunque el bolso ya llegó');
+  rmo = await loadRm();
+  assert.equal(rmo.subtotal, 50);
+  assert.equal(rmo.status, 'RECEIVED');
+  assert.equal(rmo.products.filter((p) => p.status !== 'CANCELLED').length, 1);
+  step('se puede quitar un producto sin comprar aunque otros del mismo pedido ya se hayan comprado');
+
+  // Último producto: el pedido completo se cancela y libera todo lo pagado.
+  const solo = ok(await createOrder({ clientId: rm.clientId, type: 'PERSONAL_SHOPPER', items: [{ name: 'Lentes', quantity: 1, unitPrice: 10 }] }), 'pedido de un producto');
+  const soloOrder = await prisma.order.findUniqueOrThrow({ where: { id: solo.orderId }, include: { products: true, invoice: true } });
+  const lastRemoved = ok(await removeOrderProduct(soloOrder.products[0].id, 'Sin stock'), 'eliminar el único producto');
+  assert.equal(lastRemoved.orderCancelled, true);
+  const soloAfter = await prisma.order.findUniqueOrThrow({ where: { id: solo.orderId }, include: { invoice: true } });
+  assert.equal(soloAfter.status, 'CANCELLED');
+  assert.equal(soloAfter.invoice?.status, 'CANCELLED');
+  step('al quitar el último producto el pedido y su factura se cancelan');
 
   console.log(`\n${passed} verificaciones de punta a punta superadas.`);
 }

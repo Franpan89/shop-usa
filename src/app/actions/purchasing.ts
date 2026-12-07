@@ -8,6 +8,8 @@ import { audit, getSettings, getTenantId, inTransaction } from '@/lib/tenant';
 import { createInvoice, reconcileClient, refreshOrder } from '@/lib/accounting';
 import { receiveIntoConsolidation } from '@/lib/consolidation';
 import { custodyFee } from '@/lib/domain/pricing';
+import { canRemoveProductPhoto } from '@/lib/domain/orderItems';
+import { removeProductPhotos } from '@/lib/storage';
 
 function revalidateFlow(clientIds: string[] = []) {
   revalidatePath('/compras');
@@ -59,11 +61,31 @@ export const undoProductPurchased = safe(async function undoProductPurchased(pro
   return { success: true };
 });
 
-export const setProductPhoto = safe(async function setProductPhoto(productId: string, imageUrl: string) {
-  await requireStaff();
-  if (!imageUrl?.trim()) throw new Error('Foto inválida');
-  const product = await prisma.product.update({ where: { id: productId }, data: { imageUrl: imageUrl.trim() }, select: { clientId: true } });
+/**
+ * Cambia o quita la foto de un producto (pedidos y recepción). `null` = quitar.
+ * El archivo anterior se borra del Storage después de guardar; la foto solo se puede quitar
+ * hasta antes de recibir el producto (después es el respaldo de la recepción: solo se reemplaza).
+ */
+export const setProductPhoto = safe(async function setProductPhoto(productId: string, imageUrl: string | null) {
+  const user = await requireStaff();
+  const product = await prisma.product.findUnique({
+    where: { id: productId },
+    select: { clientId: true, orderId: true, status: true, origin: true, imageUrl: true },
+  });
+  if (!product) throw new Error('Producto no encontrado');
+  if (product.status === 'CANCELLED') throw new Error('El producto fue eliminado del pedido');
+
+  const next = imageUrl?.trim() || null;
+  if (!next && !canRemoveProductPhoto(product.status, product.origin)) {
+    throw new Error('Este producto ya fue recibido: la foto es el respaldo de la recepción. Puedes reemplazarla, pero no quitarla.');
+  }
+  if (next === product.imageUrl) return { success: true };
+
+  await prisma.product.update({ where: { id: productId }, data: { imageUrl: next } });
+  await audit(prisma, { userName: user.name, action: next ? 'product.photo.replace' : 'product.photo.remove', entity: 'Product', entityId: productId });
+  await removeProductPhotos([product.imageUrl]);
   revalidateFlow([product.clientId]);
+  if (product.orderId) revalidatePath(`/pedidos/${product.orderId}`);
   return { success: true };
 });
 
@@ -149,6 +171,7 @@ export const deleteCasilleroItem = safe(async function deleteCasilleroItem(produ
   if (product.origin !== 'CASILLERO') throw new Error('Solo se pueden eliminar productos de Casillero');
   if (product.pkgId || product.consolidation?.status === 'CLOSED') throw new Error('Ya está en un despacho; no se puede eliminar');
   await prisma.product.delete({ where: { id: productId } });
+  await removeProductPhotos([product.imageUrl]);
   revalidateFlow([product.clientId]);
   return { success: true };
 });
@@ -162,6 +185,7 @@ export const updateCasilleroItem = safe(async function updateCasilleroItem(produ
     where: { id: productId },
     data: { name: input.name.trim(), quantity: Math.floor(input.quantity), ...(input.imageUrl ? { imageUrl: input.imageUrl } : {}) },
   });
+  if (input.imageUrl) await removeProductPhotos([product.imageUrl]);
   revalidateFlow([product.clientId]);
   return { success: true };
 });
