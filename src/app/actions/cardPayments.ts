@@ -8,6 +8,7 @@ import { finalizeCardCheckout } from '@/lib/cardPayments';
 import { toCents } from '@/lib/domain/money';
 import { createPaymentLink, isSquareConfigured } from '@/lib/square';
 import { invoiceBalanceOf } from '@/lib/logistics';
+import { getSiteUrl } from '@/lib/siteUrl';
 
 const MIN_CENTS = 100; // Square rechaza montos muy pequeños y no vale la pena el cobro de menos de $1
 
@@ -43,7 +44,7 @@ export const createCardCheckout = safe(async function createCardCheckout(input: 
   });
 
   try {
-    const site = process.env.NEXT_PUBLIC_SITE_URL || 'http://localhost:3000';
+    const site = await getSiteUrl();
     const link = await createPaymentLink({
       checkoutId: checkout.id,
       cents,

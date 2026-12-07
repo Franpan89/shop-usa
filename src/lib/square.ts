@@ -50,11 +50,18 @@ async function call<T>(method: 'GET' | 'POST', path: string, body?: unknown): Pr
       'Content-Type': 'application/json',
     },
     body: body ? JSON.stringify(body) : undefined,
+  }).catch((err) => {
+    console.error('[square] sin respuesta', method, path, err);
+    throw new SquareError('No se pudo comunicar con Square (sin conexión)', []);
   });
   const json = (await res.json().catch(() => ({}))) as T & { errors?: { code: string; detail?: string }[] };
   if (!res.ok) {
     console.error('[square]', method, path, res.status, JSON.stringify(json.errors ?? json));
-    throw new SquareError('No se pudo comunicar con Square', (json.errors ?? []).map((e) => e.code));
+    const errors = (json.errors ?? []) as { code: string; field?: string }[];
+    const first = errors[0];
+    // El código no es sensible y permite saber qué falló (credenciales, ubicación, URL de regreso…) sin abrir los logs.
+    const detail = first ? ` (${first.code}${first.field ? ` · ${first.field}` : ''})` : ` (HTTP ${res.status})`;
+    throw new SquareError(`No se pudo comunicar con Square${detail}`, errors.map((e) => e.code));
   }
   return json;
 }
