@@ -39,7 +39,12 @@ export default async function DespachosPage() {
                 <td>{d.pkgs.length}</td>
                 <td>{d.pkgs.reduce((s, p) => s + p.products.reduce((x, y) => x + y.quantity, 0), 0)}</td>
                 <td>{d.status === 'CONFIRMED' ? <ToneBadge tone="success" small>Salió {shortDate(d.confirmedAt)}</ToneBadge> : <ToneBadge tone="warning" small>Borrador</ToneBadge>}</td>
-                <td><Link href={`/despachos/${d.id}`} className="btn btn-secondary btn-sm">Abrir</Link></td>
+                <td>
+                  <div className="row" style={{ justifyContent: 'flex-end' }}>
+                    <Link href={`/despachos/${d.id}?nueva=1`} className="btn btn-sm">Crear factura</Link>
+                    <Link href={`/despachos/${d.id}`} className="btn btn-secondary btn-sm">Abrir</Link>
+                  </div>
+                </td>
               </tr>
             ))}
           </tbody>

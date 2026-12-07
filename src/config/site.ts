@@ -36,6 +36,25 @@ export const SITE = {
   },
 } as const;
 
+/** Bodega de la que sale cada destino (encabezado de la factura de envío). */
+export interface DispatchWarehouse {
+  name: string;
+  /** Una línea por renglón, tal como se imprime. */
+  lines: string[];
+}
+
+/**
+ * Bodega que aparece en la factura de envío de un despacho, FIJA por país de destino
+ * (clave en minúsculas y sin tildes). Hoy solo Ecuador: todo despacho a Ecuador sale de
+ * Serviexpress Logistics, Doral. Para otro destino se agrega su entrada aquí.
+ */
+export const DISPATCH_WAREHOUSES: Record<string, DispatchWarehouse> = {
+  ecuador: {
+    name: "Serviexpress Logistics",
+    lines: ["Dirección: 2141 NW 73th Ave", "Doral, FL 33122", "Tel.: 305-300-6642"],
+  },
+};
+
 /** Nombre del negocio tal como aparece en los textos internos ("Shop USA no adelanta dinero…"). */
 export const OPERATOR = process.env.NEXT_PUBLIC_BRAND_NAME || "Shop USA";
 
