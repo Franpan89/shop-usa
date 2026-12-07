@@ -616,7 +616,15 @@ async function main() {
   assert.equal(late.guideId, again.guideId);
   assert.equal(await prisma.guide.count({ where: { pkgId: plain.pkgId } }), 1);
   blocked(await setGuideStatus(late.guideId, 'IN_TRANSIT'), 'sigue el estado', 'estado manual en guía de PKG');
-  blocked(await voidGuide(late.guideId, ''), 'junto con el pkg', 'anular guía de PKG');
+  // Una guía de caja que sobra se anula; generarla de nuevo la reactiva con el mismo número.
+  ok(await voidGuide(late.guideId, 'guía de más'), 'anular guía de PKG');
+  assert.equal((await prisma.guide.findUniqueOrThrow({ where: { id: late.guideId } })).status, 'VOIDED');
+  const restored = ok(await generatePkgGuide(plain.pkgId), 'reactivar la guía anulada');
+  assert.equal(restored.guideId, late.guideId);
+  const restoredRow = await prisma.guide.findUniqueOrThrow({ where: { id: late.guideId } });
+  assert.equal(restoredRow.status, 'CREATED');
+  assert.equal(restoredRow.voidedAt, null);
+  assert.equal(await prisma.guide.count({ where: { pkgId: plain.pkgId } }), 1);
   const pkgLabel = (await getLabelData([late.guideId]))[0];
   assert.equal(pkgLabel.series, 'PKG');
   assert.equal(pkgLabel.destination, 'ECUADOR');
