@@ -358,7 +358,6 @@ export const voidGuide = safe(async function voidGuide(id: string, reason: strin
   const tenantId = await getTenantId();
   const guide = await prisma.guide.findFirst({ where: { id, tenantId } });
   if (!guide) throw new Error('Guía no encontrada');
-  if (guide.series === 'PKG') throw new Error('La guía de un PKG se elimina junto con el PKG');
   if (guide.status === 'VOIDED') throw new Error('La guía ya está anulada');
   if (guide.status === 'DELIVERED') throw new Error('No se puede anular una guía entregada');
   await prisma.guide.update({ where: { id }, data: { status: 'VOIDED', voidedAt: new Date(), voidReason: optionalRaw(reason) } });

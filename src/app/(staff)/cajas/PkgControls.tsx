@@ -26,7 +26,9 @@ export function NewPkgButton({ countries, suggested }: { countries: string[]; su
   const [open, setOpen] = useState(false);
   const [country, setCountry] = useState(countries[0] ?? '');
   const [number, setNumber] = useState(String(suggested));
-  const [withGuide, setWithGuide] = useState(true);
+  // Desmarcada por defecto: la guía de la caja es una etiqueta aparte (sin remitente ni destinatario) y,
+  // si además se crean guías de envío con este PKG, parecía una guía duplicada y vacía.
+  const [withGuide, setWithGuide] = useState(false);
   const [pending, startTransition] = useTransition();
 
   return (
@@ -53,7 +55,10 @@ export function NewPkgButton({ countries, suggested }: { countries: string[]; su
             <input type="checkbox" checked={withGuide} onChange={(e) => setWithGuide(e.target.checked)} />
             <span>
               Crear también la guía de la caja
-              <span className="input-hint" style={{ display: 'block' }}>Etiqueta 4 × 6 IFLWH con código de barras; lleva {`PKG${parseInt(number, 10) || suggested}`} como tracking.</span>
+              <span className="input-hint" style={{ display: 'block' }}>
+                Solo para rotular la caja física (sin remitente ni destinatario); toma su propio número IFLWH y lleva {`PKG${parseInt(number, 10) || suggested}`} como tracking.
+                No la marques si vas a crear las guías de envío en “Crear guía”: saldría una guía de más.
+              </span>
             </span>
           </label>
           <div className="row" style={{ justifyContent: 'flex-end' }}>
@@ -300,12 +305,16 @@ export function PkgInfoForm({ pkgId, number, trackingNumber, carrier, notes, num
 }
 
 /** Guía (etiqueta térmica) de la caja: imprimirla o generarla si el PKG se creó sin ella. */
-export function PkgGuidePanel({ pkgId, guide }: { pkgId: string; guide: { id: string; code: string; printCount: number } | null }) {
+export function PkgGuidePanel({ pkgId, guide }: { pkgId: string; guide: { id: string; code: string; printCount: number; status: string } | null }) {
   const router = useRouter();
-  if (!guide) {
+  if (!guide || guide.status === 'VOIDED') {
     return (
       <div className="stack-sm">
-        <p className="muted small">Este PKG todavía no tiene guía. Al generarla toma el siguiente número IFLWH y lleva este PKG como tracking.</p>
+        <p className="muted small">
+          {guide
+            ? `La guía ${guide.code} de esta caja está anulada. Al generarla de nuevo se reactiva con el mismo número.`
+            : 'Este PKG todavía no tiene guía. Al generarla toma el siguiente número IFLWH y lleva este PKG como tracking.'}
+        </p>
         <ActionButton className="btn btn-secondary btn-sm" success="Guía creada" action={() => generatePkgGuide(pkgId)} onDone={() => router.refresh()}>
           Generar guía
         </ActionButton>
