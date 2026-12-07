@@ -2,7 +2,7 @@
 
 import { useRef, useState } from 'react';
 import { createClient as createBrowserSupabase } from '@/lib/supabase/client';
-import { requestUpload } from '@/app/actions/uploads';
+import { discardUploadedPhoto, requestUpload } from '@/app/actions/uploads';
 import { toast } from './Toast';
 
 interface ImageUploaderProps {
@@ -15,6 +15,8 @@ interface ImageUploaderProps {
   /** Permite también PDF (comprobantes). */
   allowPdf?: boolean;
   compact?: boolean;
+  /** Muestra "Quitar" cuando ya hay un valor (por defecto sí). */
+  canRemove?: boolean;
 }
 
 /** Reduce fotos de celular (varios MB) a un JPEG liviano antes de subirlas. */
@@ -29,11 +31,20 @@ export async function compress(file: File, maxSide = 1600, quality = 0.82): Prom
   return new Promise((resolve) => canvas.toBlob((b) => resolve(b ?? file), 'image/jpeg', quality));
 }
 
-export default function ImageUploader({ kind, value, onChange, label, required, allowPdf, compact }: ImageUploaderProps) {
+export default function ImageUploader({ kind, value, onChange, label, required, allowPdf, compact, canRemove = true }: ImageUploaderProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const cameraRef = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [localPreview, setLocalPreview] = useState<string | null>(null);
+  /** Última foto subida desde este componente: si se cambia o se quita antes de guardar, se borra del Storage. */
+  const uploadedUrl = useRef<string | null>(null);
+
+  function discardPreviousUpload() {
+    const previous = uploadedUrl.current;
+    uploadedUrl.current = null;
+    // El servidor no borra nada que algún producto ya esté usando.
+    if (previous && kind === 'product') void discardUploadedPhoto(previous);
+  }
 
   const preview = localPreview ?? (kind === 'product' ? value ?? null : null);
 
@@ -52,6 +63,8 @@ export default function ImageUploader({ kind, value, onChange, label, required, 
       if (error) throw new Error(error.message);
 
       setLocalPreview(isPdf ? null : URL.createObjectURL(blob));
+      discardPreviousUpload();
+      uploadedUrl.current = kind === 'product' ? target.publicUrl : null;
       onChange(kind === 'product' ? target.publicUrl : target.path);
     } catch (err) {
       toast(err instanceof Error ? err.message : 'No se pudo subir el archivo', 'error');
@@ -115,12 +128,13 @@ export default function ImageUploader({ kind, value, onChange, label, required, 
             </button>
           </>
         )}
-        {hasValue && !busy && (
+        {hasValue && !busy && canRemove && (
           <button
             type="button"
             className="btn btn-ghost btn-sm"
             onClick={() => {
               setLocalPreview(null);
+              discardPreviousUpload();
               onChange(null);
             }}
           >

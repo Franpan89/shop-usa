@@ -3,7 +3,7 @@
 import { useState, useTransition } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
-import Thumb from '@/components/ui/Thumb';
+import ProductPhoto from '@/components/ui/ProductPhoto';
 import ImageUploader from '@/components/ui/ImageUploader';
 import { toast } from '@/components/ui/Toast';
 import { receiveProducts, setProductPhoto } from '@/app/actions/purchasing';
@@ -29,10 +29,11 @@ export interface ReceiveGroup {
 export default function ReceiveList({ groups }: { groups: ReceiveGroup[] }) {
   const router = useRouter();
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [photos, setPhotos] = useState<Record<string, string>>({});
+  // Foto elegida o quitada en esta pantalla (null = quitada); manda sobre la que vino del servidor.
+  const [photos, setPhotos] = useState<Record<string, string | null>>({});
   const [pending, startTransition] = useTransition();
 
-  const photoOf = (i: ReceiveItem) => photos[i.id] ?? i.imageUrl;
+  const photoOf = (i: ReceiveItem) => (i.id in photos ? photos[i.id] : i.imageUrl);
   const toggle = (id: string) =>
     setSelected((prev) => {
       const next = new Set(prev);
@@ -96,7 +97,21 @@ export default function ReceiveList({ groups }: { groups: ReceiveGroup[] }) {
             return (
               <div key={i.id} className={`group-row${selected.has(i.id) ? ' selected' : ''}`}>
                 <input type="checkbox" aria-label={`Recibido: ${i.name}`} disabled={!photo} checked={selected.has(i.id)} onChange={() => toggle(i.id)} style={{ width: 20, height: 20, accentColor: 'var(--accent-color)' }} />
-                {photo ? <Thumb src={photo} alt={i.name} /> : <ImageUploader kind="product" compact value={null} onChange={(v) => setPhoto(i, v)} />}
+                {photo ? (
+                  <ProductPhoto
+                    productId={i.id}
+                    imageUrl={photo}
+                    alt={i.name}
+                    canRemove
+                    onChanged={(url) => {
+                      setPhotos((p) => ({ ...p, [i.id]: url }));
+                      // Sin foto no se puede recibir: si se quitó, se destilda.
+                      if (!url) setSelected((prev) => { const next = new Set(prev); next.delete(i.id); return next; });
+                    }}
+                  />
+                ) : (
+                  <ImageUploader kind="product" compact value={null} onChange={(v) => setPhoto(i, v)} />
+                )}
                 <div className="grow">
                   <div className="strong">{i.name}{i.quantity > 1 ? ` (x${i.quantity})` : ''}</div>
                   <div className="muted small">

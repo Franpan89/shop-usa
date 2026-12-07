@@ -1,8 +1,10 @@
 import 'server-only';
 import { createAdminClient } from '@/lib/supabase/admin';
+import prisma from '@/lib/prisma';
+import { PRODUCT_PHOTO_BUCKET, productPhotoPath } from '@/lib/domain/photos';
 
 /** Fotos de productos: bucket público (rutas con UUID, sin información sensible). */
-export const PRODUCT_BUCKET = 'product-photos';
+export const PRODUCT_BUCKET = PRODUCT_PHOTO_BUCKET;
 /** Comprobantes de pago: bucket privado, se leen con URLs firmadas de corta duración. */
 export const PROOF_BUCKET = 'payment-proofs';
 /** Recibos de gastos: bucket privado, solo el personal los ve (URLs firmadas). */
@@ -79,6 +81,29 @@ export async function signedReceiptUrls(paths: (string | null | undefined)[]): P
     if (row.path && row.signedUrl) out.set(row.path, row.signedUrl);
   }
   return out;
+}
+
+/**
+ * Borra del Storage las fotos de producto que ya no usa ningún producto (se llama DESPUÉS de
+ * guardar en la base: si falla, el producto ya quedó bien y solo sobra un archivo).
+ * Solo toca archivos que subió la aplicación a su propio bucket y nunca uno que otro producto
+ * siga mostrando. Usa el cliente de servicio (salta RLS): la autorización la hace quien llama
+ * con requireStaff().
+ */
+export async function removeProductPhotos(urls: (string | null | undefined)[]): Promise<void> {
+  const unique = Array.from(new Set(urls.filter((u): u is string => !!u)));
+  if (unique.length === 0) return;
+  try {
+    const origin = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const stillUsed = new Set((await prisma.product.findMany({ where: { imageUrl: { in: unique } }, select: { imageUrl: true } })).map((p) => p.imageUrl));
+    const paths = unique.filter((u) => !stillUsed.has(u)).map((u) => productPhotoPath(u, origin)).filter((p): p is string => !!p);
+    if (paths.length === 0) return;
+    const { error } = await createAdminClient().storage.from(PRODUCT_BUCKET).remove(paths);
+    if (error) console.error('[storage] no se pudieron borrar fotos', error.message);
+  } catch (error) {
+    // Archivos huérfanos no afectan la operación.
+    console.error('[storage] no se pudieron borrar fotos', error);
+  }
 }
 
 /** Borra recibos del Storage. Es una limpieza: si falla, el gasto ya quedó bien guardado. */

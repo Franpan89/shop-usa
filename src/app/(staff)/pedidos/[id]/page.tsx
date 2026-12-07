@@ -11,10 +11,22 @@ import Thumb from '@/components/ui/Thumb';
 import CopyButton from '@/components/ui/CopyButton';
 import PaymentReview from '@/components/finance/PaymentReview';
 import { RegisterPaymentModal } from '@/components/finance/FinanceModals';
-import { CancelOrderButton, CourtesyButton, PurchaseAllButton, PurchaseButton } from './OrderActions';
+import ProductPhoto from '@/components/ui/ProductPhoto';
+import { toCents } from '@/lib/domain/money';
+import { canRemoveProductPhoto, describeProductRemoval, planProductRemoval, productRemovalBlockReason } from '@/lib/domain/orderItems';
+import { CancelOrderButton, CourtesyButton, PurchaseAllButton, PurchaseButton, RemoveProductButton } from './OrderActions';
 import { OPERATOR } from '@/config/site';
 
 export const dynamic = 'force-dynamic';
+
+const HISTORY_LABEL: Record<string, string> = {
+  'order.create': 'Pedido creado',
+  'order.update': 'Pedido editado',
+  'order.cancel': 'Pedido cancelado',
+  'order.product.remove': 'Producto eliminado del pedido',
+  'order.courtesy': 'Compra a crédito autorizada',
+  'order.courtesy.revoke': 'Autorización de crédito retirada',
+};
 
 export default async function OrderDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const user = await requireStaff();
@@ -51,6 +63,29 @@ export default async function OrderDetailPage({ params }: { params: Promise<{ id
   const readyToBuy = live.filter((p) => p.status === 'READY_TO_BUY');
   const editable = !order.cancelledAt && !order.products.some((p) => PRODUCT_STATUS_RANK[p.status] >= PRODUCT_STATUS_RANK.PURCHASED);
   const serviceLabel = order.type === 'CART' ? 'Servicio Compramos tu carrito' : 'Servicio Personal Shopper';
+
+  // Eliminar un producto: solo antes de comprarlo. El texto de confirmación muestra el efecto
+  // exacto en el total del pedido y en lo que el cliente ya pagó.
+  const paidCents = invoice ? toCents(invoice.paidAmount) : 0;
+  const removalConfirm = new Map<string, string>();
+  if (!order.cancelledAt) {
+    const lines = live.map((p) => ({ id: p.id, unitPrice: p.unitPrice ?? 0, quantity: p.quantity }));
+    for (const p of live) {
+      if (productRemovalBlockReason(p.status)) continue;
+      const plan = planProductRemoval({
+        lines,
+        removeId: p.id,
+        pricing: {
+          taxRatePercent: order.taxRatePercent,
+          serviceRatePercent: order.serviceFeePercent,
+          extraCharges: order.extraCharges,
+          discount: order.discountType && order.discountValue ? { type: order.discountType, value: order.discountValue } : null,
+        },
+        paidCents,
+      });
+      removalConfirm.set(p.id, describeProductRemoval(plan, p.name, paidCents));
+    }
+  }
 
   const summary = orderSummaryText({
     code: orderCode(order.number),
@@ -113,7 +148,13 @@ export default async function OrderDetailPage({ params }: { params: Promise<{ id
                 <tbody>
                   {order.products.map((p) => (
                     <tr key={p.id} style={p.status === 'CANCELLED' ? { opacity: 0.5 } : undefined}>
-                      <td><Thumb src={p.imageUrl} alt={p.name} /></td>
+                      <td>
+                        {p.status === 'CANCELLED' ? (
+                          <Thumb src={p.imageUrl} alt={p.name} />
+                        ) : (
+                          <ProductPhoto productId={p.id} imageUrl={p.imageUrl} alt={p.name} canRemove={canRemoveProductPhoto(p.status, p.origin)} />
+                        )}
+                      </td>
                       <td>
                         <div className="strong">{qty(p.name, p.quantity)}</div>
                         <div className="muted small">
@@ -127,6 +168,7 @@ export default async function OrderDetailPage({ params }: { params: Promise<{ id
                       <td className="nowrap">
                         {p.status === 'READY_TO_BUY' && <PurchaseButton productId={p.id} purchased={false} />}
                         {p.status === 'PURCHASED' && <PurchaseButton productId={p.id} purchased />}
+                        {removalConfirm.has(p.id) && <RemoveProductButton productId={p.id} productName={p.name} confirm={removalConfirm.get(p.id)!} />}
                       </td>
                     </tr>
                   ))}
@@ -166,7 +208,7 @@ export default async function OrderDetailPage({ params }: { params: Promise<{ id
               <div className="stack-sm small">
                 {history.map((h) => (
                   <div key={h.id} className="row-between">
-                    <span>{h.action}{h.userName ? <span className="muted"> · {h.userName}</span> : null}</span>
+                    <span>{HISTORY_LABEL[h.action] ?? h.action}{h.userName ? <span className="muted"> · {h.userName}</span> : null}</span>
                     <span className="muted">{longDateTime(h.createdAt)}</span>
                   </div>
                 ))}

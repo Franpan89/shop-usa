@@ -35,7 +35,8 @@ export default async function EditarPedidoPage({ params }: { params: Promise<{ i
           clientId: order.clientId,
           type: order.type,
           serviceRate: order.serviceFeePercent,
-          items: order.products.map((p) => ({ name: p.name, quantity: p.quantity, unitPrice: p.unitPrice ?? 0, storeName: p.storeName ?? '', url: p.url ?? '', variant: p.variant ?? '', notes: p.notes ?? '', imageUrl: p.imageUrl ?? '' })),
+          // Los productos eliminados del pedido (cancelados) no vuelven al formulario.
+          items: order.products.filter((p) => p.status !== 'CANCELLED').map((p) => ({ name: p.name, quantity: p.quantity, unitPrice: p.unitPrice ?? 0, storeName: p.storeName ?? '', url: p.url ?? '', variant: p.variant ?? '', notes: p.notes ?? '', imageUrl: p.imageUrl ?? '' })),
           discount: order.discountType && order.discountValue ? { type: order.discountType, value: order.discountValue, reason: order.discountReason ?? 'Ajuste' } : null,
           extraCharges: order.extraCharges,
           extraChargesNote: order.extraChargesNote ?? '',

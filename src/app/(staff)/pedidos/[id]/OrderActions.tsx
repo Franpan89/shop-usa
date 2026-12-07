@@ -2,8 +2,43 @@
 
 import { useRouter } from 'next/navigation';
 import ActionButton from '@/components/ui/ActionButton';
-import { authorizeCourtesy, cancelOrder, revokeCourtesy } from '@/app/actions/orders';
+import { toast } from '@/components/ui/Toast';
+import { authorizeCourtesy, cancelOrder, removeOrderProduct, revokeCourtesy } from '@/app/actions/orders';
 import { markProductsPurchased, undoProductPurchased } from '@/app/actions/purchasing';
+
+const usd = (n: number) => `$${n.toFixed(2)}`;
+
+/**
+ * Quita un producto del pedido (p. ej. ya no hay stock). El texto de confirmación llega calculado
+ * desde el servidor con el nuevo total y lo que se le devolvería al cliente.
+ */
+export function RemoveProductButton({ productId, productName, confirm }: { productId: string; productName: string; confirm: string }) {
+  const router = useRouter();
+  return (
+    <ActionButton
+      className="btn btn-ghost btn-sm"
+      title={`Eliminar "${productName}" del pedido`}
+      confirm={confirm}
+      confirmLabel="Eliminar producto"
+      prompt={{ label: 'Motivo', defaultValue: 'Sin stock', placeholder: 'Sin stock, el cliente ya no lo quiere…' }}
+      action={async (reason) => {
+        const res = await removeOrderProduct(productId, reason);
+        if (res.ok) {
+          toast(
+            res.orderCancelled
+              ? 'Era el último producto: el pedido quedó cancelado'
+              : `Producto eliminado. Nuevo total del pedido: ${usd(res.total)}${res.creditReturned > 0 ? ` · ${usd(res.creditReturned)} quedan como saldo del cliente` : ''}`,
+            'success',
+          );
+          router.refresh();
+        }
+        return res;
+      }}
+    >
+      🗑️
+    </ActionButton>
+  );
+}
 
 export function CancelOrderButton({ orderId }: { orderId: string }) {
   const router = useRouter();

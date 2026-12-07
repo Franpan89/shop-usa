@@ -5,7 +5,8 @@ import { ORIGIN } from '@/lib/domain/flow';
 import { orderCode } from '@/lib/logistics';
 import { Empty, PageHeader, Tabs, longDateTime } from '@/components/ui/kit';
 import SearchFilter from '@/components/SearchFilter';
-import Thumb from '@/components/ui/Thumb';
+import ProductPhoto from '@/components/ui/ProductPhoto';
+import { canRemoveProductPhoto } from '@/lib/domain/orderItems';
 import ReceiveList, { type ReceiveGroup } from './ReceiveList';
 import CasilleroReception from './CasilleroReception';
 import RecentRow from './RecentRow';
@@ -115,7 +116,7 @@ export default async function RecepcionPage({ searchParams }: { searchParams: Pr
             ) : (
               recent.map((p) => (
                 <div key={p.id} className="group-row">
-                  <Thumb src={p.imageUrl} alt={p.name} />
+                  <ProductPhoto productId={p.id} imageUrl={p.imageUrl} alt={p.name} canRemove={canRemoveProductPhoto(p.status, p.origin)} />
                   <div className="grow">
                     <div className="strong">{p.name}{p.quantity > 1 ? ` (x${p.quantity})` : ''}</div>
                     <div className="muted small">{p.client.name} · <span className="mono">{p.client.code}</span> · {ORIGIN[p.origin].icon} {ORIGIN[p.origin].label}</div>

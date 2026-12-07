@@ -24,6 +24,10 @@ import {
 } from '@/lib/accounting';
 import { computePurchase, effectiveServiceRate } from '@/lib/domain/pricing';
 import { PRODUCT_STATUS_RANK } from '@/lib/domain/flow';
+import { planProductRemoval, productRemovalBlockReason, REMOVABLE_PRODUCT_STATUSES } from '@/lib/domain/orderItems';
+import { photosToDiscard } from '@/lib/domain/photos';
+import { toCents } from '@/lib/domain/money';
+import { removeProductPhotos } from '@/lib/storage';
 import { recordCatalogUsage } from '@/lib/catalog';
 
 export interface OrderItemInput {
@@ -104,9 +108,34 @@ function revalidateOrderPaths(orderId: string, clientId: string) {
   revalidatePath(`/pedidos/${orderId}`);
   revalidatePath('/pagos');
   revalidatePath('/compras');
+  revalidatePath('/recepcion');
   revalidatePath('/dashboard');
   revalidatePath(`/clientes/${clientId}`);
   revalidatePath('/portal');
+}
+
+type OrderForInvoice = { type: OrderType; taxRatePercent: number; serviceFeePercent: number; invoice: { id: string } | null };
+
+/** Reescribe las líneas y el total de la factura del pedido con los nuevos totales. */
+async function rewriteOrderInvoice(
+  tx: Prisma.TransactionClient,
+  order: OrderForInvoice,
+  totals: ReturnType<typeof computePurchase>,
+  cfg: { itemCount: number; extraNote?: string | null; discountReason?: string | null },
+) {
+  if (!order.invoice) return;
+  await tx.invoiceLine.deleteMany({ where: { invoiceId: order.invoice.id } });
+  const lines = invoiceLines(order.type, totals, {
+    taxRatePercent: order.taxRatePercent,
+    serviceRatePercent: order.serviceFeePercent,
+    itemCount: cfg.itemCount,
+    extraNote: cfg.extraNote,
+    discountReason: cfg.discountReason,
+  });
+  await tx.invoiceLine.createMany({
+    data: lines.map((l, i) => ({ invoiceId: order.invoice!.id, kind: l.kind, description: l.description, amount: l.amount, sortOrder: i })),
+  });
+  await tx.invoice.update({ where: { id: order.invoice.id }, data: { total: totals.total } });
 }
 
 /**
@@ -216,13 +245,15 @@ export const updateOrder = safe(async function updateOrder(orderId: string, inpu
 
   const order = await prisma.order.findUnique({
     where: { id: orderId },
-    include: { products: { select: { status: true } }, invoice: { select: { id: true } }, benefitUsed: { select: { id: true } } },
+    include: { products: { select: { status: true, imageUrl: true } }, invoice: { select: { id: true } }, benefitUsed: { select: { id: true } } },
   });
   if (!order) throw new Error('Pedido no encontrado');
   if (order.cancelledAt) throw new Error('El pedido está cancelado');
   if (order.products.some((p) => PRODUCT_STATUS_RANK[p.status] >= PRODUCT_STATUS_RANK.PURCHASED)) {
     throw new Error('No se puede editar: ya hay productos comprados');
   }
+  // Los productos eliminados antes (CANCELLED) se conservan como historial; solo se reemplazan los vivos.
+  const previousPhotos = order.products.filter((p) => p.status !== 'CANCELLED').map((p) => p.imageUrl);
   await inTransaction(async (tx) => {
     // Se conserva la tasa con que se generó (incluido el beneficio de referido, si lo usó).
     const rate = order.serviceFeePercent;
@@ -234,7 +265,7 @@ export const updateOrder = safe(async function updateOrder(orderId: string, inpu
       discount,
     });
 
-    await tx.product.deleteMany({ where: { orderId } });
+    await tx.product.deleteMany({ where: { orderId, status: { not: 'CANCELLED' } } });
     await tx.product.createMany({
       data: items.map((i) => ({
         tenantId: order.tenantId,
@@ -263,26 +294,15 @@ export const updateOrder = safe(async function updateOrder(orderId: string, inpu
       },
     });
 
-    if (order.invoice) {
-      await tx.invoiceLine.deleteMany({ where: { invoiceId: order.invoice.id } });
-      const lines = invoiceLines(order.type, totals, {
-        taxRatePercent: order.taxRatePercent,
-        serviceRatePercent: rate,
-        itemCount: items.length,
-        extraNote: input.extraChargesNote,
-        discountReason: discount?.reason,
-      });
-      await tx.invoiceLine.createMany({
-        data: lines.map((l, i) => ({ invoiceId: order.invoice!.id, kind: l.kind, description: l.description, amount: l.amount, sortOrder: i })),
-      });
-      await tx.invoice.update({ where: { id: order.invoice.id }, data: { total: totals.total } });
-    }
+    await rewriteOrderInvoice(tx, order, totals, { itemCount: items.length, extraNote: input.extraChargesNote, discountReason: discount?.reason });
 
     await reconcileClient(tx, order.clientId);
     await refreshOrder(tx, orderId);
     await audit(tx, { userName: user.name, action: 'order.update', entity: 'Order', entityId: orderId, data: { total: totals.total } });
   });
 
+  // Fotos quitadas o reemplazadas en el formulario: ya no las usa nadie, se borran del Storage.
+  await removeProductPhotos(photosToDiscard(previousPhotos, items.map((i) => i.imageUrl)));
   for (const i of items) await recordCatalogUsage(order.tenantId, { name: i.name, unitPrice: i.unitPrice });
   revalidateOrderPaths(orderId, order.clientId);
   return { success: true };
@@ -301,30 +321,126 @@ export const cancelOrder = safe(async function cancelOrder(orderId: string, reas
     throw new Error('No se puede cancelar: ya hay productos comprados');
   }
 
-  await inTransaction(async (tx) => {
-    await tx.product.updateMany({ where: { orderId }, data: { status: 'CANCELLED' } });
-    await tx.order.update({
-      where: { id: orderId },
-      data: { cancelledAt: new Date(), cancelReason: reason?.trim() || null, status: 'CANCELLED' },
-    });
-    // El beneficio que usó el pedido vuelve a quedar disponible.
-    await tx.referralBenefit.updateMany({
-      where: { usedOrderId: orderId },
-      data: { status: 'AVAILABLE', usedOrderId: null, usedAt: null },
-    });
-    if (order.invoice) {
-      // El beneficio que habría generado esta compra se anula (un pedido cancelado no es compra válida).
-      await tx.referralBenefit.updateMany({
-        where: { sourceInvoiceId: order.invoice.id, status: 'AVAILABLE' },
-        data: { status: 'VOIDED', voidedReason: 'Pedido cancelado' },
-      });
-      await cancelInvoice(tx, order.invoice.id);
-    }
-    await audit(tx, { userName: user.name, action: 'order.cancel', entity: 'Order', entityId: orderId, data: { reason } });
-  });
+  await inTransaction((tx) => cancelOrderInTx(tx, { id: orderId, invoice: order.invoice }, reason, user.name));
 
   revalidateOrderPaths(orderId, order.clientId);
   return { success: true };
+});
+
+/** Cancela el pedido completo dentro de una transacción (libera pagos y beneficio de referido). */
+async function cancelOrderInTx(
+  tx: Prisma.TransactionClient,
+  order: { id: string; invoice: { id: string } | null },
+  reason: string | null | undefined,
+  userName: string,
+) {
+  await tx.product.updateMany({ where: { orderId: order.id }, data: { status: 'CANCELLED' } });
+  await tx.order.update({
+    where: { id: order.id },
+    data: { cancelledAt: new Date(), cancelReason: reason?.trim() || null, status: 'CANCELLED' },
+  });
+  // El beneficio que usó el pedido vuelve a quedar disponible.
+  await tx.referralBenefit.updateMany({
+    where: { usedOrderId: order.id },
+    data: { status: 'AVAILABLE', usedOrderId: null, usedAt: null },
+  });
+  if (order.invoice) {
+    // El beneficio que habría generado esta compra se anula (un pedido cancelado no es compra válida).
+    await tx.referralBenefit.updateMany({
+      where: { sourceInvoiceId: order.invoice.id, status: 'AVAILABLE' },
+      data: { status: 'VOIDED', voidedReason: 'Pedido cancelado' },
+    });
+    await cancelInvoice(tx, order.invoice.id);
+  }
+  await audit(tx, { userName, action: 'order.cancel', entity: 'Order', entityId: order.id, data: { reason } });
+}
+
+/**
+ * Elimina un producto de un pedido (p. ej. ya no hay stock). No se borra la fila: el producto
+ * queda CANCELADO como historial y se audita con su motivo.
+ *
+ * Contabilidad: solo si Shop USA aún no lo compró. El pedido y su factura se recalculan con lo que
+ * queda (mismo tax, tasa de servicio, otros costos y descuento); si el cliente ya había pagado de
+ * más, el excedente se libera y queda como saldo del cliente (se aplica solo a sus otros cargos
+ * pendientes, si los tiene). Si era el último producto, el pedido completo se cancela.
+ */
+export const removeOrderProduct = safe(async function removeOrderProduct(productId: string, reason?: string) {
+  const user = await requireStaff();
+  const product = await prisma.product.findUnique({ where: { id: productId }, select: { id: true, name: true, status: true, orderId: true } });
+  if (!product) throw new Error('Producto no encontrado');
+  if (!product.orderId) throw new Error('Este producto no pertenece a un pedido');
+  const blocked = productRemovalBlockReason(product.status);
+  if (blocked) throw new Error(blocked);
+
+  const order = await prisma.order.findUnique({
+    where: { id: product.orderId },
+    include: {
+      products: { where: { status: { not: 'CANCELLED' } }, select: { id: true, unitPrice: true, quantity: true } },
+      invoice: { select: { id: true, paidAmount: true } },
+    },
+  });
+  if (!order) throw new Error('Pedido no encontrado');
+  if (order.cancelledAt) throw new Error('El pedido está cancelado');
+
+  const plan = planProductRemoval({
+    lines: order.products.map((p) => ({ id: p.id, unitPrice: p.unitPrice ?? 0, quantity: p.quantity })),
+    removeId: productId,
+    pricing: {
+      taxRatePercent: order.taxRatePercent,
+      serviceRatePercent: order.serviceFeePercent,
+      extraCharges: order.extraCharges,
+      discount: order.discountType && order.discountValue ? { type: order.discountType, value: order.discountValue } : null,
+    },
+    paidCents: order.invoice ? toCents(order.invoice.paidAmount) : 0,
+  });
+  const cleanReason = reason?.trim() || null;
+
+  await inTransaction(async (tx) => {
+    // Reclama el producto dentro de la transacción: si alguien lo compró mientras tanto, no se elimina.
+    const claimed = await tx.product.updateMany({
+      where: { id: productId, status: { in: [...REMOVABLE_PRODUCT_STATUSES] } },
+      data: { status: 'CANCELLED' },
+    });
+    if (claimed.count !== 1) throw new Error('El producto cambió de estado mientras tanto. Actualiza la página e intenta de nuevo.');
+
+    if (plan.orderEmpty) {
+      const cancelReason = `Se eliminó el último producto (${product.name})${cleanReason ? `: ${cleanReason}` : ''}`;
+      await cancelOrderInTx(tx, { id: order.id, invoice: order.invoice }, cancelReason, user.name);
+    } else {
+      await tx.order.update({
+        where: { id: order.id },
+        data: {
+          subtotal: plan.after.subtotal,
+          taxAmount: plan.after.tax,
+          serviceFeeAmount: plan.after.serviceFee,
+          discountAmount: plan.after.discountAmount,
+          totalAmount: plan.after.total,
+        },
+      });
+      await rewriteOrderInvoice(tx, order, plan.after, { itemCount: plan.remaining, extraNote: order.extraChargesNote, discountReason: order.discountReason });
+      // Si la factura quedó cubierta de más, se devuelve el excedente al saldo del cliente.
+      await reconcileClient(tx, order.clientId);
+      await refreshOrder(tx, order.id);
+    }
+    await audit(tx, {
+      userName: user.name,
+      action: 'order.product.remove',
+      entity: 'Order',
+      entityId: order.id,
+      data: {
+        productId,
+        product: product.name,
+        reason: cleanReason,
+        totalBefore: plan.before.total,
+        totalAfter: plan.after.total,
+        creditReturned: plan.creditReturnedCents / 100,
+        orderCancelled: plan.orderEmpty,
+      },
+    });
+  });
+
+  revalidateOrderPaths(order.id, order.clientId);
+  return { success: true, orderCancelled: plan.orderEmpty, total: plan.after.total, creditReturned: plan.creditReturnedCents / 100 };
 });
 
 /**
