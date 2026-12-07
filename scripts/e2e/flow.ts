@@ -21,6 +21,8 @@ import {
   deleteShipper, generatePkgGuide, registerGuidePrints, setGuideIdentifierActive, setGuideStatus, updateGuide, voidGuide,
 } from '@/app/actions/guides';
 import { getLabelData } from '@/lib/guides';
+import { createMissingInvoices, saveDispatchInvoice } from '@/app/actions/invoices';
+import { getDispatchGuideRows, getInvoiceViews } from '@/lib/invoices';
 import { setCustodyActive, deliverCustodyPackages } from '@/app/actions/custody';
 import { portalSetDecision, portalSubmitTransfer } from '@/app/actions/portal';
 import { rejectAccessRequest, requestPortalAccess } from '@/app/actions/access';
@@ -706,6 +708,79 @@ async function main() {
   assert.equal(soloAfter.status, 'CANCELLED');
   assert.equal(soloAfter.invoice?.status, 'CANCELLED');
   step('al quitar el último producto el pedido y su factura se cancelan');
+
+  // Facturas de envío del despacho: una por guía IFL que viaja en sus PKG (tracking PKG{n}); no se duplican.
+  console.log('Etapa 11 — facturas de envío de los despachos');
+  const pkgI = ok(await createPkg({ country: 'Ecuador' }), 'PKG de la factura');
+  created.pkgs.push(pkgI.pkgId);
+  const pkgIRow = await prisma.pkg.findUniqueOrThrow({ where: { id: pkgI.pkgId } });
+  const dspI = ok(await createDispatch({ country: 'Ecuador', date: new Date().toISOString().slice(0, 10) }), 'despacho para facturar');
+  created.dispatches.push(dspI.dispatchId);
+  await prisma.pkg.update({ where: { id: pkgI.pkgId }, data: { dispatchId: dspI.dispatchId } });
+  const inv1 = ok(await createGuide({ ...base, refNumber: pkgIRow.number }), 'guía 1 del despacho');
+  const inv2 = ok(await createGuide({ ...base, refNumber: pkgIRow.number, contents: 'suplementos', declaredValue: 35.5, itemCount: 3 }), 'guía 2 del despacho');
+  const outside = ok(await createGuide({ ...base, refNumber: pkgIRow.number + 500 }), 'guía de otro PKG (fuera del despacho)');
+
+  const rows0 = await getDispatchGuideRows(dspI.dispatchId, (await prisma.dispatch.findUniqueOrThrow({ where: { id: dspI.dispatchId } })).tenantId, [pkgIRow.number]);
+  assert.deepEqual(rows0.map((r) => r.guideId), [inv1.guideId, inv2.guideId], 'solo las guías que viajan en los PKG del despacho');
+  assert.equal(rows0[0].pkgRef, `PKG${pkgIRow.number}`);
+  assert.equal(rows0[0].defaults.shipperName, `E2E REMITENTE ${stamp}`);
+  assert.equal(rows0[0].defaults.consigneeName, 'E2E DESTINATARIA');
+  assert.equal(rows0[0].defaults.consigneeAddress, 'CALLE DEL BATAN, CUENCA, AZUAY, ECUADOR');
+  assert.equal(rows0[0].defaults.consigneePhone, '0974268718');
+  assert.equal(rows0[0].defaults.contents, 'ZAPATOS PRENDAS DE VESTIR');
+  assert.equal(rows0[0].defaults.declaredValue, '200');
+  assert.equal(rows0[1].defaults.itemCount, '3');
+  assert.ok(rows0.every((r) => r.invoice === null));
+  step(`el despacho lista sus guías de envío (${inv1.code}, ${inv2.code}) con los datos del sistema precargados; no la de otro PKG`);
+
+  const form1 = { ...rows0[0].defaults, declaredValue: '250.5', notes: 'frágil' };
+  const made = ok(await saveDispatchInvoice(dspI.dispatchId, inv1.guideId, form1), 'crear factura');
+  assert.equal(made.created, true);
+  const again1 = ok(await saveDispatchInvoice(dspI.dispatchId, inv1.guideId, { ...form1, itemCount: '4' }), 'editar factura');
+  assert.equal(again1.created, false);
+  assert.equal(again1.invoiceId, made.invoiceId);
+  assert.equal(await prisma.dispatchInvoice.count({ where: { guideId: inv1.guideId } }), 1, 'guardar dos veces no duplica la factura');
+  const stored = await prisma.dispatchInvoice.findUniqueOrThrow({ where: { guideId: inv1.guideId } });
+  assert.equal(stored.guideCode, inv1.code);
+  assert.equal(stored.pkgRef, `PKG${pkgIRow.number}`);
+  assert.equal(stored.declaredValue, 250.5);
+  assert.equal(stored.itemCount, 4);
+  const guideAfter = await prisma.guide.findUniqueOrThrow({ where: { id: inv1.guideId } });
+  assert.equal(guideAfter.declaredValue, 200, 'editar la factura no cambia la guía');
+  assert.equal(guideAfter.itemCount, 1);
+  assert.ok(await prisma.auditLog.findFirst({ where: { entity: 'DispatchInvoice', entityId: made.invoiceId, action: 'dispatchInvoice.update' } }), 'queda en la auditoría');
+  step('una factura por guía: guardar otra vez la actualiza (no se duplica), conserva la guía intacta y queda auditada');
+
+  blocked(await saveDispatchInvoice(dspI.dispatchId, outside.guideId, rows0[0].defaults), 'no viaja', 'guía de otro PKG');
+  blocked(await saveDispatchInvoice(dspI.dispatchId, inv2.guideId, { ...rows0[1].defaults, declaredValue: '0' }), 'valor comercial', 'valor en cero');
+  blocked(await saveDispatchInvoice(dspI.dispatchId, inv2.guideId, { ...rows0[1].defaults, consigneeName: ' ' }), 'beneficiario', 'sin beneficiario');
+  assert.equal(await prisma.dispatchInvoice.count({ where: { guideId: inv2.guideId } }), 0, 'un intento rechazado no crea factura');
+  const dspPa = ok(await createDispatch({ country: 'Panamá', date: new Date().toISOString().slice(0, 10) }), 'despacho a Panamá');
+  created.dispatches.push(dspPa.dispatchId);
+  blocked(await saveDispatchInvoice(dspPa.dispatchId, inv2.guideId, rows0[1].defaults), 'bodega', 'destino sin bodega configurada');
+  step('rechaza guía de otro PKG, valor en cero, sin beneficiario y un destino sin bodega; lo rechazado no crea factura');
+
+  const missing1 = ok(await createMissingInvoices(dspI.dispatchId), 'crear las que faltan');
+  assert.equal(missing1.created, 1);
+  assert.deepEqual(missing1.incomplete, []);
+  const missing2 = ok(await createMissingInvoices(dspI.dispatchId), 'crear las que faltan otra vez');
+  assert.equal(missing2.created, 0);
+  assert.equal(await prisma.dispatchInvoice.count({ where: { dispatchId: dspI.dispatchId } }), 2);
+  step('"Crear las que faltan" crea solo las pendientes y no repite');
+
+  const { views, label } = await getInvoiceViews({ dispatchId: dspI.dispatchId });
+  assert.deepEqual(views.map((v) => v.guideCode), [inv1.code, inv2.code]);
+  assert.equal(views[0].fileName, `${inv1.code}-PKG${pkgIRow.number}`);
+  assert.equal(views[0].warehouse.name, 'Serviexpress Logistics');
+  assert.equal(views[1].declaredValue, 35.5);
+  assert.equal(label, `Facturas DSP${String((await prisma.dispatch.findUniqueOrThrow({ where: { id: dspI.dispatchId } })).number).padStart(3, '0')}`);
+  ok(await voidGuide(inv2.guideId, 'error de digitación'), 'anular guía facturada');
+  const afterVoid = await getInvoiceViews({ dispatchId: dspI.dispatchId });
+  assert.equal(afterVoid.views.length, 1);
+  assert.equal(afterVoid.skipped, 1);
+  assert.equal(afterVoid.label, views[0].fileName, 'con una sola factura el título del PDF es IFLWH…-PKG…');
+  step('imprimir trae las facturas con la bodega de Ecuador y el nombre IFLWH…-PKG…; una guía anulada se omite');
 
   console.log(`\n${passed} verificaciones de punta a punta superadas.`);
 }

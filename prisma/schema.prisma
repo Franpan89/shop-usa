@@ -40,6 +40,7 @@ model Tenant {
   consignees         Consignee[]
   guides             Guide[]
   guideIdentifiers   GuideIdentifier[]
+  dispatchInvoices   DispatchInvoice[]
 }
 
 model User {
@@ -701,7 +702,8 @@ model Dispatch {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  pkgs Pkg[]
+  pkgs     Pkg[]
+  invoices DispatchInvoice[]
 
   @@unique([tenantId, number])
 }
@@ -709,6 +711,44 @@ model Dispatch {
 enum DispatchStatus {
   DRAFT
   CONFIRMED
+}
+
+/// Factura de envío (documento para aduana) de una guía IFL que sale en un despacho. Una sola por guía
+/// (`guideId` único: no se duplica); los datos se copian de la guía, el remitente y el destinatario al
+/// crearla y desde ahí se editan a mano sin tocar la guía. La bodega es fija por país (config/site.ts).
+model DispatchInvoice {
+  id         String   @id @default(cuid())
+  tenantId   String
+  tenant     Tenant   @relation(fields: [tenantId], references: [id])
+  dispatchId String
+  dispatch   Dispatch @relation(fields: [dispatchId], references: [id], onDelete: Cascade)
+  guideId    String   @unique
+  guide      Guide    @relation(fields: [guideId], references: [id], onDelete: Cascade)
+
+  guideCode String // IFLWH00102 (número de guía que se imprime)
+  pkgRef    String? // PKG381 (la caja en que viaja; arma el nombre del archivo)
+
+  shipperName      String
+  shipperId        String? // "CÉDULA 0912345678"
+  shipperAddress   String?
+  shipperPhone     String?
+  consigneeName    String
+  consigneeId      String?
+  consigneeAddress String?
+  consigneePhone   String?
+
+  contents      String
+  declaredValue Float // valor comercial del contenido, USD
+  itemCount     Int // unidades físicas
+  notes         String?
+
+  issuedAt  DateTime @default(now())
+  createdBy String?
+  updatedBy String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([dispatchId])
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -885,6 +925,8 @@ model Guide {
   consignee   Consignee? @relation(fields: [consigneeId], references: [id])
   pkgId       String?    @unique
   pkg         Pkg?       @relation(fields: [pkgId], references: [id], onDelete: Cascade)
+  /// Factura de envío (despachos); solo las guías IFL la tienen.
+  invoice     DispatchInvoice?
 
   contents             String?
   itemCount            Int     @default(1)

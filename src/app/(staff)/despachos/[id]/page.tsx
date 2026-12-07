@@ -3,16 +3,20 @@ import { notFound } from 'next/navigation';
 import prisma from '@/lib/prisma';
 import { requireStaff } from '@/lib/auth';
 import { PKG_STATUS } from '@/lib/domain/flow';
+import { warehouseFor } from '@/lib/domain/invoices';
+import { getDispatchGuideRows } from '@/lib/invoices';
 import { dispatchCode, pkgCode } from '@/lib/logistics';
 import { Alert, Empty, Kpi, KpiGrid, PageHeader, Panel, StatusBadge, ToneBadge, qty, shortDate } from '@/components/ui/kit';
 import PrintButton from '../../clientes/[id]/estado-de-cuenta/PrintButton';
 import { AvailablePkgs, ConfirmDispatchButton, DeleteDispatchButton, RemovePkgButton } from '../DispatchControls';
+import { InvoiceEditorButton, InvoicesPanelBody } from '../InvoiceControls';
 
 export const dynamic = 'force-dynamic';
 
-export default async function DispatchDetailPage({ params }: { params: Promise<{ id: string }> }) {
+export default async function DispatchDetailPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<{ nueva?: string }> }) {
   await requireStaff();
   const { id } = await params;
+  const { nueva } = await searchParams;
 
   const dispatch = await prisma.dispatch.findUnique({
     where: { id },
@@ -34,6 +38,10 @@ export default async function DispatchDetailPage({ params }: { params: Promise<{
       })
     : [];
 
+  // Facturas de envío: una por guía IFL que viaja en los PKG de este despacho. La bodega es fija por país de destino.
+  const warehouse = warehouseFor(dispatch.country);
+  const invoiceRows = await getDispatchGuideRows(dispatch.id, dispatch.tenantId, dispatch.pkgs.map((p) => p.number));
+
   const units = dispatch.pkgs.reduce((s, p) => s + p.products.reduce((x, y) => x + y.quantity, 0), 0);
   const clients = new Set(dispatch.pkgs.flatMap((p) => p.products.map((x) => x.clientId))).size;
 
@@ -48,6 +56,18 @@ export default async function DispatchDetailPage({ params }: { params: Promise<{
           <>
             {draft && <ConfirmDispatchButton dispatchId={dispatch.id} disabled={dispatch.pkgs.length === 0} />}
             {draft && <DeleteDispatchButton dispatchId={dispatch.id} />}
+            {warehouse ? (
+              <InvoiceEditorButton
+                dispatchId={dispatch.id}
+                rows={invoiceRows}
+                warehouse={warehouse}
+                label="Crear factura"
+                className="btn btn-mint"
+                defaultOpen={nueva === '1'}
+              />
+            ) : (
+              <button type="button" className="btn btn-mint" disabled title={`El destino ${dispatch.country} no tiene bodega configurada para la factura`}>Crear factura</button>
+            )}
             <PrintButton />
           </>
         }
@@ -60,6 +80,19 @@ export default async function DispatchDetailPage({ params }: { params: Promise<{
       </KpiGrid>
 
       {draft && <Alert tone="info">Mientras el despacho esté en borrador los productos siguen <strong>en bodega</strong>. Solo al confirmarlo pasan a <strong>en tránsito</strong> y se avisa a los clientes.</Alert>}
+
+      <div id="facturas" className="no-print" style={{ marginBottom: 20, scrollMarginTop: 16 }}>
+        <Panel
+          title="Facturas de envío"
+          subtitle={`Una por guía de envío que viaja en los PKG de este despacho (${invoiceRows.filter((r) => r.invoice).length} de ${invoiceRows.length}). Sin logos, lista para aduana.`}
+        >
+          {warehouse ? (
+            <InvoicesPanelBody dispatchId={dispatch.id} rows={invoiceRows} warehouse={warehouse} disabled={false} />
+          ) : (
+            <Alert tone="warning">El destino <strong>{dispatch.country}</strong> no tiene una bodega configurada para la factura. Agrégala en <span className="mono">src/config/site.ts</span> (DISPATCH_WAREHOUSES).</Alert>
+          )}
+        </Panel>
+      </div>
 
       <div className="page-grid">
         <div className="stack">
