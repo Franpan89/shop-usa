@@ -42,20 +42,34 @@ export default async function DesconsolidacionPage({ searchParams }: { searchPar
     include: {
       client: { select: { id: true, name: true, code: true, country: true } },
       pkg: { select: { number: true } },
-      consolidation: { select: { invoice: { select: { total: true, paidAmount: true, status: true } } } },
+      consolidation: {
+        select: {
+          id: true,
+          realWeight: true,
+          invoice: { select: { total: true, paidAmount: true, status: true } },
+          _count: { select: { products: { where: { status: { not: 'CANCELLED' } } } } },
+        },
+      },
     },
     orderBy: [{ client: { name: 'asc' } }, { createdAt: 'asc' }],
+  });
+  // Para corregir el dueño de un producto: solo clientes del mismo destino.
+  const clients = await prisma.client.findMany({
+    where: { tenantId, country: { in: Array.from(new Set(products.map((p) => p.client.country))) } },
+    select: { id: true, name: true, code: true, country: true },
+    orderBy: { name: 'asc' },
   });
 
   const groups = new Map<string, DeconGroup>();
   for (const p of products) {
     if (!groups.has(p.client.id)) {
       const balance = invoiceBalanceOf(p.consolidation?.invoice);
-      groups.set(p.client.id, { clientId: p.client.id, clientName: p.client.name, clientCode: p.client.code, balance, authorized: isDeliveryAuthorized(balance, ruleFor(p.client.country)), items: [] });
+      groups.set(p.client.id, { clientId: p.client.id, clientName: p.client.name, clientCode: p.client.code, country: p.client.country, balance,authorized: isDeliveryAuthorized(balance, ruleFor(p.client.country)), items: [] });
     }
     groups.get(p.client.id)!.items.push({
       id: p.id, name: p.name, quantity: p.quantity, imageUrl: p.imageUrl, pkgCode: p.pkg ? pkgCode(p.pkg.number) : '—',
-      done: p.status !== 'IN_TRANSIT', issueNote: p.issueNote,
+      done: p.status !== 'IN_TRANSIT', issueNote: p.issueNote, delivered: p.status === 'DELIVERED',
+      shipment: p.consolidation ? { id: p.consolidation.id, weight: p.consolidation.realWeight, items: p.consolidation._count.products } : null,
     });
   }
   const list = Array.from(groups.values());
@@ -65,7 +79,7 @@ export default async function DesconsolidacionPage({ searchParams }: { searchPar
     <>
       <PageHeader back={{ href: '/desconsolidacion', label: 'Elegir otros PKG' }} title="Desconsolidación" subtitle={`${list.length} cliente(s) · ${products.length} producto(s) · ${pending} por confirmar. Prepara una sola funda por cliente.`} />
       {pending === 0 && <Alert tone="success">Todo confirmado. Los productos ya están <strong>listos para retirar</strong>. <Link href="/entregas" className="link">Ir a Entregas →</Link></Alert>}
-      {list.length === 0 ? <div className="glass-panel static"><Empty icon="🗂️" title="Estos PKG no tienen productos pendientes" /></div> : <DeconList groups={list} />}
+      {list.length === 0 ? <div className="glass-panel static"><Empty icon="🗂️" title="Estos PKG no tienen productos pendientes" /></div> : <DeconList groups={list} clients={clients} />}
     </>
   );
 }

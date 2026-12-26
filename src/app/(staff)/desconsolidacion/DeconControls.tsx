@@ -8,6 +8,9 @@ import ActionButton from '@/components/ui/ActionButton';
 import { toast } from '@/components/ui/Toast';
 import { confirmProductsArrived, receivePkgsAtDestination } from '@/app/actions/logistics';
 import { setProductIssue } from '@/app/actions/purchasing';
+import type { PickableClient } from '@/components/ui/ClientPicker';
+import ReassignModal from './ReassignModal';
+import UndoReceivedButton from '@/components/ui/UndoReceivedButton';
 
 export function PkgSelector({ pkgs }: { pkgs: { id: string; code: string; units: number; status: string; country: string }[] }) {
   const router = useRouter();
@@ -55,23 +58,34 @@ export interface DeconItem {
   pkgCode: string;
   done: boolean;
   issueNote: string | null;
+  delivered: boolean;
+  shipment: { id: string; weight: number; items: number } | null;
 }
 
 export interface DeconGroup {
   clientId: string;
   clientName: string;
   clientCode: string;
+  country: string;
   balance: number;
   authorized: boolean;
   items: DeconItem[];
 }
 
 /** Mercancía agrupada por cliente: una sola funda por persona aunque sus productos vengan en varios PKG (8.19). */
-export function DeconList({ groups }: { groups: DeconGroup[] }) {
+export function DeconList({ groups, clients }: { groups: DeconGroup[]; clients: PickableClient[] }) {
   const router = useRouter();
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const [pending, startTransition] = useTransition();
+  const [moving, setMoving] = useState<{ group: DeconGroup; items: DeconItem[] } | null>(null);
   const toggle = (id: string) => setChecked((prev) => { const n = new Set(prev); if (n.has(id)) n.delete(id); else n.add(id); return n; });
+
+  /** Los marcados deben ser de una sola persona para poder cambiarles el cliente juntos. */
+  function moveChecked() {
+    const owners = groups.filter((g) => g.items.some((i) => checked.has(i.id)));
+    if (owners.length !== 1) return toast('Marca productos de un solo cliente', 'error');
+    setMoving({ group: owners[0], items: owners[0].items.filter((i) => checked.has(i.id)) });
+  }
 
   function confirm(ids: string[]) {
     startTransition(async () => {
@@ -88,6 +102,7 @@ export function DeconList({ groups }: { groups: DeconGroup[] }) {
       {groups.map((g) => {
         const pendingItems = g.items.filter((i) => !i.done);
         const total = g.items.reduce((s, i) => s + i.quantity, 0);
+        const movable = g.items.filter((i) => !i.delivered);
         return (
           <div key={g.clientId} className="group-card">
             <div className="group-head">
@@ -98,6 +113,7 @@ export function DeconList({ groups }: { groups: DeconGroup[] }) {
               </div>
               <div className="row">
                 <span className={`auth-pill ${g.authorized ? 'ok' : 'no'}`}>{g.authorized ? '🟢 Autorizado para entrega' : `🔴 No entregar · saldo $${g.balance.toFixed(2)}`}</span>
+                {movable.length > 0 && <button className="btn btn-ghost btn-sm" onClick={() => setMoving({ group: g, items: movable })}>Cambiar cliente del envío</button>}
                 {pendingItems.length > 0 && <button className="btn btn-secondary btn-sm" disabled={pending} onClick={() => confirm(pendingItems.map((i) => i.id))}>✓ Todo encontrado</button>}
               </div>
             </div>
@@ -109,6 +125,10 @@ export function DeconList({ groups }: { groups: DeconGroup[] }) {
                   <div className="strong">{i.name}{i.quantity > 1 ? ` (x${i.quantity})` : ''}</div>
                   <div className="muted small">Debe estar en <span className="mono strong">{i.pkgCode}</span>{i.issueNote && <span style={{ color: 'var(--color-danger)' }}> · ⚠️ {i.issueNote}</span>}</div>
                 </div>
+                {!i.delivered && (
+                  <button type="button" className="btn btn-ghost btn-sm" onClick={() => setMoving({ group: g, items: [i] })}>Cambiar cliente</button>
+                )}
+                {i.done && !i.delivered && <UndoReceivedButton productId={i.id} name={i.name} at="destination" />}
                 {!i.done && (
                   <ActionButton
                     className="btn btn-ghost btn-sm"
@@ -129,8 +149,17 @@ export function DeconList({ groups }: { groups: DeconGroup[] }) {
       {checked.size > 0 && (
         <div className="sticky-bar">
           <span><strong>{checked.size}</strong> producto(s) encontrados</span>
+          <button className="btn btn-secondary btn-sm" disabled={pending} onClick={moveChecked}>Cambiar cliente</button>
           <button className="btn btn-sm" disabled={pending} onClick={() => confirm(Array.from(checked))}>{pending ? '⏳…' : 'Confirmar recibidos'}</button>
         </div>
+      )}
+      {moving && (
+        <ReassignModal
+          items={moving.items}
+          fromName={moving.group.clientName}
+          clients={clients.filter((c) => c.country === moving.group.country && c.id !== moving.group.clientId)}
+          onClose={(moved) => { setMoving(null); if (moved) setChecked(new Set()); }}
+        />
       )}
     </>
   );

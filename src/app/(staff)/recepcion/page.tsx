@@ -10,6 +10,7 @@ import { canRemoveProductPhoto } from '@/lib/domain/orderItems';
 import ReceiveList, { type ReceiveGroup } from './ReceiveList';
 import CasilleroReception from './CasilleroReception';
 import RecentRow from './RecentRow';
+import UndoReceivedButton from '@/components/ui/UndoReceivedButton';
 
 import { nowMs } from '@/lib/clock';
 import { OPERATOR } from '@/config/site';
@@ -122,6 +123,9 @@ export default async function RecepcionPage({ searchParams }: { searchParams: Pr
                     <div className="muted small">{p.client.name} · <span className="mono">{p.client.code}</span> · {ORIGIN[p.origin].icon} {ORIGIN[p.origin].label}</div>
                   </div>
                   <span className="muted small">{longDateTime(p.receivedAt)}</span>
+                  {p.origin !== 'CASILLERO' && p.status === 'RECEIVED' && !p.pkgId && p.consolidation?.status !== 'CLOSED' && (
+                    <UndoReceivedButton productId={p.id} name={p.name} at="warehouse" />
+                  )}
                   <RecentRow productId={p.id} canDelete={p.origin === 'CASILLERO' && !p.pkgId && p.consolidation?.status !== 'CLOSED'} />
                 </div>
               ))

@@ -10,6 +10,7 @@ import { getCountryRuleMap, invoiceBalanceOf, suggestNextPkgNumber } from '@/lib
 import { isDeliveryAuthorized, isDispatchAuthorized, PKG_TO_PRODUCT_STATUS } from '@/lib/domain/flow';
 import { PKG_PREFIX, guideRef } from '@/lib/domain/guides';
 import { ensurePkgGuide } from '@/lib/guides';
+import { reassignProductsTx } from '@/lib/consolidation';
 import { sendReadyForPickupEmail, sendShippedEmail } from '@/lib/email';
 
 function revalidateLogistics(clientIds: string[] = []) {
@@ -337,6 +338,23 @@ export const receivePkgsAtDestination = safe(async function receivePkgsAtDestina
 });
 
 /**
+ * Corrige el dueño de productos que venían a nombre de otra persona (uno, varios o todo el envío).
+ * El envío y el costo de los productos pasan a la cuenta del cliente correcto.
+ */
+export const reassignProductsClient = safe(async function reassignProductsClient(productIds: string[], clientId: string, weight?: number | null) {
+  const user = await requireStaff();
+  if (!Array.isArray(productIds) || productIds.length === 0) throw new Error('Selecciona los productos');
+  if (!clientId) throw new Error('Selecciona el cliente correcto');
+
+  const res = await inTransaction((tx) => reassignProductsTx(tx, { productIds, clientId, weight, userName: user.name }));
+
+  revalidateLogistics([res.sourceId, res.targetId]);
+  for (const p of ['/pedidos', '/pagos']) revalidatePath(p);
+  for (const id of res.pkgIds) revalidatePath(`/cajas/${id}`);
+  return { success: true, clientName: res.targetName };
+});
+
+/**
  * Confirma productos encontrados durante la desconsolidación: pasan a LISTO PARA RETIRAR.
  * Avisa al cliente y, si todo el PKG ya fue confirmado, cierra el PKG como listo.
  */
@@ -382,10 +400,32 @@ export const confirmProductsArrived = safe(async function confirmProductsArrived
   return { success: true, count: productIds.length };
 });
 
+/** Deshace una confirmación de llegada marcada por error: el producto vuelve a EN TRÁNSITO. */
+export const undoProductArrived = safe(async function undoProductArrived(productId: string) {
+  const user = await requireStaff();
+
+  const clientId = await inTransaction(async (tx) => {
+    const product = await tx.product.findUnique({ where: { id: productId } });
+    if (!product) throw new Error('Producto no encontrado');
+    if (product.status !== 'READY_FOR_PICKUP' || !product.pkgId) throw new Error('El producto no está como recibido en destino');
+
+    await tx.product.update({ where: { id: productId }, data: { status: 'IN_TRANSIT', destinationReceivedAt: null } });
+    await tx.pkg.update({ where: { id: product.pkgId }, data: { status: 'AT_DESTINATION' } });
+    await audit(tx, { userName: user.name, action: 'deconsolidation.undo', entity: 'Product', entityId: productId });
+    return product.clientId;
+  });
+
+  revalidateLogistics([clientId]);
+  return { success: true };
+});
+
 // ── Entregas ────────────────────────────────────────────────────────────────
 
-/** Entrega al cliente. Se bloquea si la factura del despacho mantiene saldo y el país lo exige (7.11). */
-export const markProductsDelivered = safe(async function markProductsDelivered(productIds: string[]) {
+/**
+ * Entrega al cliente. Se bloquea si la factura del despacho mantiene saldo y el país lo exige (7.11),
+ * salvo que un administrador autorice entregar con saldo: la deuda sigue en la cuenta del cliente.
+ */
+export const markProductsDelivered = safe(async function markProductsDelivered(productIds: string[], options?: { withBalance?: boolean }) {
   const user = await requireStaff();
   if (!productIds?.length) throw new Error('Selecciona los productos a entregar');
 
@@ -397,10 +437,13 @@ export const markProductsDelivered = safe(async function markProductsDelivered(p
     },
   });
   const { ruleFor } = await getCountryRuleMap();
+  const owing: string[] = [];
   for (const p of products) {
     if (p.status !== 'READY_FOR_PICKUP') throw new Error(`"${p.name}" todavía no está listo para retirar`);
     if (!isDeliveryAuthorized(invoiceBalanceOf(p.consolidation?.invoice), ruleFor(p.client.country))) {
-      throw new Error(`NO ENTREGAR a ${p.client.name}: tiene saldo pendiente en su factura de despacho`);
+      if (!options?.withBalance) throw new Error(`NO ENTREGAR a ${p.client.name}: tiene saldo pendiente en su factura de despacho`);
+      if (user.role !== 'ADMIN') throw new Error('Solo un administrador puede autorizar una entrega con saldo pendiente');
+      owing.push(p.id);
     }
   }
 
@@ -412,6 +455,9 @@ export const markProductsDelivered = safe(async function markProductsDelivered(p
       if (open === 0) await tx.pkg.update({ where: { id: pkgId }, data: { status: 'DELIVERED' } });
     }
     await audit(tx, { userName: user.name, action: 'product.delivered', entity: 'Product', data: { count: productIds.length } });
+    if (owing.length > 0) {
+      await audit(tx, { userName: user.name, action: 'product.delivered.with_balance', entity: 'Product', data: { productIds: owing } });
+    }
   });
 
   revalidateLogistics(products.map((p) => p.clientId));

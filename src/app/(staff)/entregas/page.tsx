@@ -8,7 +8,8 @@ import { Empty, PageHeader, Tabs, longDateTime, money, qty } from '@/components/
 import SearchFilter from '@/components/SearchFilter';
 import Thumb from '@/components/ui/Thumb';
 import { RegisterPaymentModal } from '@/components/finance/FinanceModals';
-import { DeliverButton } from './DeliverButton';
+import { DeliverButton, DeliverWithBalanceButton } from './DeliverButton';
+import UndoReceivedButton from '@/components/ui/UndoReceivedButton';
 
 import { nowMs } from '@/lib/clock';
 
@@ -16,7 +17,7 @@ export const dynamic = 'force-dynamic';
 
 /** Autorización de entrega (7.11): la mercancía no se entrega mientras su factura de despacho tenga saldo. */
 export default async function EntregasPage({ searchParams }: { searchParams: Promise<{ vista?: string; q?: string }> }) {
-  await requireStaff();
+  const user = await requireStaff();
   const { vista = 'retirar', q } = await searchParams;
   const tenantId = await getTenantId();
   const { ruleFor } = await getCountryRuleMap();
@@ -26,7 +27,10 @@ export default async function EntregasPage({ searchParams }: { searchParams: Pro
       tenantId,
       status: vista === 'entregados' ? 'DELIVERED' : 'READY_FOR_PICKUP',
       client: q ? { OR: [{ name: { contains: q, mode: 'insensitive' } }, { code: { contains: q, mode: 'insensitive' } }] } : undefined,
-      deliveredAt: vista === 'entregados' ? { gte: new Date(nowMs() - 30 * 86_400_000) } : undefined,
+      // Lo entregado sin pagar no desaparece a los 30 días: se queda hasta que se cobre.
+      OR: vista === 'entregados'
+        ? [{ deliveredAt: { gte: new Date(nowMs() - 30 * 86_400_000) } }, { consolidation: { invoice: { status: { in: ['PENDING', 'PARTIAL'] } } } }]
+        : undefined,
     },
     include: {
       client: { select: { id: true, name: true, code: true, country: true, deliveryMethod: true, deliveryAddress: true } },
@@ -50,7 +54,7 @@ export default async function EntregasPage({ searchParams }: { searchParams: Pro
       <PageHeader title="Entregas" subtitle="Quién puede retirar su mercancía y quién no. El semáforo depende del saldo de la factura de despacho y de las reglas del país." />
       <Tabs items={[
         { href: '/entregas?vista=retirar', label: 'Listos para retirar', count: readyCount, active: vista === 'retirar' },
-        { href: '/entregas?vista=entregados', label: 'Entregados (30 días)', active: vista === 'entregados' },
+        { href: '/entregas?vista=entregados', label: 'Entregados (30 días y por cobrar)', active: vista === 'entregados' },
       ]} />
       <div className="filter-bar"><SearchFilter placeholder="Cliente o código…" /></div>
 
@@ -62,6 +66,9 @@ export default async function EntregasPage({ searchParams }: { searchParams: Pro
           // Autorización por producto: cada uno depende de la factura de SU despacho.
           const authorizedItems = g.items.filter((i) => isDeliveryAuthorized(invoiceBalanceOf(i.consolidation?.invoice), rule));
           const ok = authorizedItems.length === g.items.length;
+          // Saldo total del grupo: cada factura de despacho se cuenta una sola vez.
+          const debt = Array.from(new Map(g.items.map((i) => [i.consolidation?.invoice?.id, invoiceBalanceOf(i.consolidation?.invoice)])).values()).reduce((s, b) => s + b, 0);
+          const payButton = <RegisterPaymentModal clientId={g.client.id} invoices={g.invoiceId ? [{ id: g.invoiceId, label: 'Factura de despacho', balance: g.balance }] : []} defaultTargetId={g.invoiceId ?? ''} trigger="💳 Registrar pago" triggerClassName="btn btn-secondary btn-sm" />;
           return (
             <div key={g.client.id} className="group-card">
               <div className="group-head">
@@ -75,8 +82,15 @@ export default async function EntregasPage({ searchParams }: { searchParams: Pro
                     <span className={`auth-pill ${ok ? 'ok' : 'no'}`}>
                       {ok ? '🟢 Autorizado para entrega' : authorizedItems.length > 0 ? `🟡 Parcial — saldo ${money(g.balance)} en parte de la mercancía` : `🔴 No entregar — saldo ${money(g.balance)}`}
                     </span>
-                    {!ok && <RegisterPaymentModal clientId={g.client.id} invoices={g.invoiceId ? [{ id: g.invoiceId, label: 'Factura de despacho', balance: g.balance }] : []} defaultTargetId={g.invoiceId ?? ''} trigger="💳 Registrar pago" triggerClassName="btn btn-secondary btn-sm" />}
+                    {!ok && payButton}
+                    {!ok && user.role === 'ADMIN' && <DeliverWithBalanceButton productIds={g.items.map((i) => i.id)} clientName={g.client.name} balance={money(debt)} />}
                     <DeliverButton productIds={authorizedItems.map((i) => i.id)} disabled={authorizedItems.length === 0} />
+                  </div>
+                )}
+                {vista === 'entregados' && debt > 0.004 && (
+                  <div className="row">
+                    <span className="auth-pill no">🔴 Entregado · pendiente de pago {money(debt)}</span>
+                    {payButton}
                   </div>
                 )}
               </div>
@@ -85,6 +99,7 @@ export default async function EntregasPage({ searchParams }: { searchParams: Pro
                   <Thumb src={p.imageUrl} alt={p.name} />
                   <div className="grow strong">{qty(p.name, p.quantity)}</div>
                   <span className="muted small">{vista === 'entregados' ? `Entregado ${longDateTime(p.deliveredAt)}` : `Llegó ${longDateTime(p.destinationReceivedAt)}`}</span>
+                  {vista === 'retirar' && p.pkgId && <UndoReceivedButton productId={p.id} name={p.name} at="destination" />}
                 </div>
               ))}
             </div>

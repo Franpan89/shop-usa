@@ -118,6 +118,32 @@ export const receiveProducts = safe(async function receiveProducts(productIds: s
   return { success: true, count: productIds.length };
 });
 
+/** Deshace una recepción marcada por error: el producto vuelve a "comprado" y sale del consolidado. */
+export const undoProductReceived = safe(async function undoProductReceived(productId: string) {
+  const user = await requireStaff();
+
+  const clientId = await inTransaction(async (tx) => {
+    const product = await tx.product.findUnique({ where: { id: productId }, include: { consolidation: { select: { id: true, status: true } } } });
+    if (!product) throw new Error('Producto no encontrado');
+    if (product.origin === 'CASILLERO') throw new Error('Los productos de Casillero se eliminan, no se desmarcan');
+    if (product.status !== 'RECEIVED') throw new Error('El producto no está como recibido en bodega');
+    if (product.pkgId) throw new Error('Ya está en un PKG; retíralo del PKG primero');
+    if (product.consolidation?.status === 'CLOSED') throw new Error('Su consolidado ya está cerrado; un administrador debe reabrirlo primero');
+
+    await tx.product.update({ where: { id: productId }, data: { status: 'PURCHASED', receivedAt: null, consolidationId: null } });
+    // Un consolidado que se queda sin productos no debe conservar el peso anterior.
+    if (product.consolidation && (await tx.product.count({ where: { consolidationId: product.consolidation.id, status: { not: 'CANCELLED' } } })) === 0) {
+      await tx.consolidation.update({ where: { id: product.consolidation.id }, data: { realWeight: 0 } });
+    }
+    if (product.orderId) await refreshOrder(tx, product.orderId);
+    await audit(tx, { userName: user.name, action: 'product.received.undo', entity: 'Product', entityId: productId });
+    return product.clientId;
+  });
+
+  revalidateFlow([clientId]);
+  return { success: true };
+});
+
 export interface CasilleroItemInput {
   name: string;
   quantity: number;
